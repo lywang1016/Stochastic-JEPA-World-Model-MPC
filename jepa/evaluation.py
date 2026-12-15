@@ -68,10 +68,10 @@ def tables(data, metrics, bins):
     return rows, calib
 
 
-def forecast_report(predictor, data):
+def forecast_report(predictor, data, batch=None):
     """Use the observed action tape for forecast scoring, never for closed-loop MPC."""
     stats, metrics, bins = evaluate(
-        predictor.net, data, predictor.device, batch=min(32, predictor.batch), detail=True
+        predictor.net, data, predictor.device, batch=batch or predictor.batch, detail=True
     )
     rows, calibration = tables(data, metrics, bins)
     report = {"roots": len(data["map_id"]), "metrics": stats}

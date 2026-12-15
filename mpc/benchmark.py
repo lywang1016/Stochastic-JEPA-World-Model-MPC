@@ -5,11 +5,13 @@ from time import perf_counter
 from . import rollout, scenes, scores
 from .physics import Physics
 
+LEARNED_MAPS = 32
+
 
 def evaluate_family(d, family, cache, predictor=None, threads=6):
     specs = rollout.arms(family)
     cache.mkdir(parents=True, exist_ok=True)
-    chunk = 16 if family == "E" else 32
+    chunk = 16 if family == "E" else LEARNED_MAPS
     name = {"static": "Static and persistence", "E": "Physics reference", "D": "JEPA"}[family]
     start = perf_counter()
     blocks = []

@@ -12,6 +12,7 @@ from dataclasses import asdict
 import numpy as np
 import torch
 
+from jepa import autotune as at
 from jepa import data as ds
 from jepa.losses import Weights, batch, joint
 from jepa.metrics import evaluate
@@ -25,27 +26,72 @@ BATCH_SIZE = 64
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     p.add_argument("--resume", action="store_true", help="Continue from runs/k1/last.pt")
     p.add_argument(
-        "--micro",
-        type=int,
-        choices=[8, 16, 32],
-        help="Override the default microbatch schedule (16 then 32)",
+        "--reference",
+        action="store_true",
+        help="Use the original 16/64 then 32/320 schedule without probing",
     )
-    p.add_argument("--chunk", type=int, help="Override the EMA chunk size (64 then 320)")
     p.add_argument(
-        "--recompute", action="store_true", help="Use activation checkpointing to save memory"
+        "--micro", type=int, choices=[8, 16, 32, 64], help="Fix the microbatch (default: auto)"
+    )
+    p.add_argument("--chunk", type=int, help="Fix the EMA encoder chunk (default: auto)")
+    p.add_argument(
+        "--recompute",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force or disable activation checkpointing (default: auto)",
+    )
+    p.add_argument(
+        "--reserve",
+        type=float,
+        default=0.10,
+        help="Fraction of available memory to leave free during auto selection",
     )
     p.add_argument("--fp32", action="store_true", help="Disable automatic BF16 on CUDA")
     return p
 
 
-def batch_plan(args, epoch):
-    # These were the two phases of the same training run. The effective batch is fixed.
-    micro = args.micro or (16 if epoch == 1 else 32)
-    chunk = args.chunk or (64 if epoch == 1 else 320)
-    return micro, chunk
+def reference_plan(epoch):
+    return at.Plan(16, 64, False) if epoch == 1 else at.Plan(32, 320, False)
+
+
+def training_probe(device, train, val, bf16, plan):
+    """Isolated warm-up and steady-state update, plus one validation batch."""
+    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+        torch.random.default_generator.manual_seed(42)
+        model = PlusJEPA(ModelConfig(checkpoint_blocks=plan.recompute)).to(device)
+        optimizer = torch.optim.AdamW(model.trainable_parameters(), lr=0.0002, weight_decay=0.01)
+        weights = Weights()
+        ids = next(batches(len(train["map_id"]), BATCH_SIZE, 0, 1, 42))[1]
+        for step in (1, 2):
+            update(
+                model,
+                optimizer,
+                train,
+                ids,
+                device,
+                plan.micro,
+                plan.chunk,
+                rate(step, SCHEDULE_EPOCHS * (len(train["map_id"]) // BATCH_SIZE)),
+                bf16,
+                weights,
+            )
+        part = {key: value if key == "wall" else value[: plan.micro] for key, value in val.items()}
+        evaluate(model, part, device, plan.micro, bf16)
+
+
+def select_plan(device, train, val, bf16, plans, reserve):
+    if device.type == "cpu":
+        return at.host_plan(plans, reserve)
+
+    def accept(plan):
+        return at.cuda_trial(
+            device, reserve, str(plan), lambda: training_probe(device, train, val, bf16, plan)
+        )
+
+    return at.choose_training(plans, accept)
 
 
 def rate(step, total):
@@ -113,24 +159,90 @@ def update(model, optimizer, train, group, device, micro, chunk, lr, bf16, weigh
 
 
 def main(args):
-    torch.set_num_threads(min(4, torch.get_num_threads()))
-    device = torch.device(args.device)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError(
-            "CUDA is unavailable. Install a compatible CUDA build of PyTorch or use --device cpu."
-        )
+    torch.set_num_threads(min(4, at.host_threads(), torch.get_num_threads()))
+    device = at.device_for(args.device)
     bf16 = device.type == "cuda" and not args.fp32 and torch.cuda.is_bf16_supported()
+    if not 0 <= args.reserve < 1:
+        raise ValueError("Use --reserve in [0, 1).")
     if args.chunk is not None and args.chunk < 1:
         raise ValueError("--chunk must be positive")
-    seed = 42
-    meta = ds.meta()
+    if args.reference and (args.micro or args.chunk or args.recompute is not None):
+        raise ValueError("--reference cannot be combined with manual plan overrides.")
     folder = ds.RUN
-    if args.resume and not (folder / "last.pt").is_file():
+    last = folder / "last.pt"
+    if args.resume and not last.is_file():
         raise FileNotFoundError("Missing runs/k1/last.pt. Start without --resume.")
     if not args.resume and folder.exists() and any(folder.iterdir()):
         raise FileExistsError("Existing training run. Use --resume or move runs/k1/ aside.")
+    meta = ds.meta()
     train = ds.read("train")
     val = ds.read("val")
+    if not len(train["map_id"]) or len(train["map_id"]) % BATCH_SIZE:
+        raise ValueError("Invalid train size")
+    if args.resume:
+        # Check before spending time on probes. Load only metadata via memory mapping.
+        saved = torch.load(last, map_location="cpu", weights_only=True, mmap=True)
+        if saved["config"]["bf16"] != bf16:
+            raise ValueError(
+                "Resume requires matching precision. Use --fp32 for an FP32 checkpoint."
+            )
+        complete = saved["step"] >= len(train["map_id"]) // BATCH_SIZE * EPOCHS
+        del saved
+    else:
+        complete = False
+    plans = list(at.training_plans(args.micro, args.chunk, args.recompute))
+    fixed = bool(args.micro and args.chunk)
+    auto = not (args.reference or fixed or complete)
+    if device.type == "cuda":
+        print(f"CUDA | {torch.cuda.get_device_name(device)} | BF16={bf16}", flush=True)
+    resume = args.resume
+    while True:
+        if auto:
+            plan = select_plan(device, train, val, bf16, plans, args.reserve)
+        elif fixed:
+            plan = at.Plan(args.micro, args.chunk, bool(args.recompute))
+        else:
+            plan = None
+        if not complete:
+            print(
+                f"Selected | {plan or 'original schedule'} | effective batch {BATCH_SIZE}",
+                flush=True,
+            )
+        # An OOM inside AdamW can leave weights partially updated. Never retry on that object.
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            return fit(device, bf16, train, val, meta, plan, resume)
+        except torch.cuda.OutOfMemoryError:
+            if device.type != "cuda" or not auto:
+                raise
+            # Avoid retrying a nearly identical batch after a runtime memory spike.
+            remaining = plans[plans.index(plan) + 1 :]
+            plans = [
+                p
+                for p in remaining
+                if p.micro != plan.micro
+                or p.recompute != plan.recompute
+                or p.chunk <= plan.chunk // 2
+            ]
+            if not plans:
+                raise
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        at.release()
+        resume = last.is_file()
+        print(
+            "CUDA OOM | discarding partial update, restoring "
+            + ("last.pt" if resume else "initial seed")
+            + " and trying smaller plans",
+            flush=True,
+        )
+
+
+def fit(device, bf16, train, val, meta, plan, resume):
+    seed = 42
+    folder = ds.RUN
+
     n = len(train["map_id"])
     effective = BATCH_SIZE
     if n % effective:
@@ -138,7 +250,7 @@ def main(args):
     per = n // effective
     total = SCHEDULE_EPOCHS * per
     end = EPOCHS * per
-    cfg = ModelConfig(checkpoint_blocks=args.recompute)
+    cfg = ModelConfig(checkpoint_blocks=bool(plan and plan.recompute))
     weights = Weights()
     config = {
         "schema": "plus_k1.train.v1",
@@ -166,7 +278,7 @@ def main(args):
     model = PlusJEPA(cfg).to(device)
     opt = torch.optim.AdamW(model.trainable_parameters(), lr=0.0002, weight_decay=0.01)
     history = {"step": 0, "best_step": 0, "best": None, "train": [], "val": []}
-    if args.resume:
+    if resume:
         ck = torch.load(folder / "last.pt", map_location="cpu", weights_only=True)
         old = ck["config"].copy()
         if old.pop("smoke", False):
@@ -187,17 +299,27 @@ def main(args):
         return
     folder.mkdir(parents=True, exist_ok=True)
     config_file = folder / "config.json"
+    timeline = history.setdefault("execution", [])
+    timeline.append(
+        dict(
+            first_update=start + 1,
+            device=str(device),
+            gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+            plan=asdict(plan) if plan else "reference",
+        )
+    )
+
+    def plan_for(epoch):
+        return plan or reference_plan(epoch)
+
     config_info = {
         **config,
         "epochs": EPOCHS,
         "target_updates": end,
+        "execution": timeline,
         "batches": [
-            {
-                "epoch": epoch,
-                "micro": batch_plan(args, epoch)[0],
-                "chunk": batch_plan(args, epoch)[1],
-            }
-            for epoch in range(1, EPOCHS + 1)
+            dict(epoch=epoch, **asdict(plan_for(epoch)))
+            for epoch in range(start // per + 1, EPOCHS + 1)
         ],
         "torch": str(torch.__version__),
         "numpy": str(np.__version__),
@@ -221,10 +343,11 @@ def main(args):
     t0 = time.monotonic()
     for step, ids in batches(n, effective, start, end, seed):
         epoch = (step - 1) // per + 1
-        micro, chunk = batch_plan(args, epoch)
+        selected = plan_for(epoch)
+        micro, chunk = selected.micro, selected.chunk
         if step == start + 1 or (step - 1) % per == 0:
             print(
-                f"Epoch {epoch}/{EPOCHS} | {micro} x {effective // micro} | EMA chunk {chunk}",
+                f"Epoch {epoch}/{EPOCHS} | {micro} x {effective // micro} | EMA chunk {chunk} | recompute={selected.recompute}",
                 flush=True,
             )
         before = time.monotonic()
