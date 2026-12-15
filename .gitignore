@@ -1,0 +1,19 @@
+# Generated datasets, checkpoints, comparisons and GUI exports
+/data/
+/runs/
+/.generating-*/
+*.pt
+*.pth
+*.npz
+*.zip
+
+# Local environment and build products
+.venv/
+__pycache__/
+*.py[cod]
+*.so
+.ruff_cache/
+.pytest_cache/
+.idea/
+.vscode/
+.DS_Store
